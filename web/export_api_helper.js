@@ -3,92 +3,6 @@ import { api } from "../../scripts/api.js";
 
 const EXTENSION_NAME = "ExportAPIHelper";
 const CSS = `
-/* ===== Export Helper floating panel ===== */
-#export-helper-panel {
-  position: fixed;
-  top: 50%;
-  right: 16px;
-  transform: translateY(-50%);
-  z-index: 9999;
-  display: flex;
-  flex-direction: column;
-  gap: 0;
-  background: var(--comfy-menu-bg, #2b2b2b);
-  border: 1px solid var(--border-color, #444);
-  border-radius: 10px;
-  padding: 6px;
-  box-shadow: 0 4px 24px rgba(0,0,0,0.4);
-  user-select: none;
-  transition: opacity 0.2s;
-}
-#export-helper-panel.collapsed > .ehp-btn-row {
-  display: none;
-}
-#export-helper-panel.collapsed {
-  border-radius: 8px;
-}
-
-/* Title / toggle row */
-.ehp-title {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 6px;
-  padding: 4px 8px;
-  font-size: 11px;
-  font-weight: 600;
-  color: var(--input-text, #ddd);
-  cursor: pointer;
-  white-space: nowrap;
-  letter-spacing: 0.5px;
-}
-.ehp-title:hover { opacity: 0.8; }
-.ehp-title .arrow {
-  font-size: 10px;
-  transition: transform 0.2s;
-}
-#export-helper-panel.collapsed .ehp-title .arrow {
-  transform: rotate(180deg);
-}
-
-/* Buttons */
-.ehp-btn-row {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  padding-top: 4px;
-}
-.ehp-btn {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 8px 14px;
-  border: none;
-  border-radius: 7px;
-  cursor: pointer;
-  font-size: 12px;
-  font-weight: 500;
-  color: #fff;
-  transition: filter 0.15s, transform 0.1s;
-  white-space: nowrap;
-  min-width: 160px;
-}
-.ehp-btn:hover { filter: brightness(1.2); }
-.ehp-btn:active { transform: scale(0.97); }
-.ehp-btn:disabled {
-  opacity: 0.5;
-  cursor: not-allowed;
-  filter: none;
-  transform: none;
-}
-
-.ehp-btn.api   { background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); }
-.ehp-btn.png   { background: linear-gradient(135deg, #f093fb 0%, #f5576c 100%); }
-.ehp-btn.both  { background: linear-gradient(135deg, #4facfe 0%, #00f2fe 100%); color: #1a1a2e; }
-
-.ehp-btn .icon { font-size: 16px; flex-shrink: 0; }
-.ehp-btn .label { flex: 1; text-align: left; }
-
 /* Toast notification */
 .ehp-toast {
   position: fixed;
@@ -122,26 +36,23 @@ function toast(msg, type = "success") {
 }
 
 function getWorkflowName() {
-    // ComfyUI title format:
-    //   " *workflow_name - ComfyUI"  (unsaved changes, leading " *")
-    //   "workflow_name - ComfyUI"    (saved)
-    //   "[30%]workflow_name - ComfyUI" (during execution)
-    //   "ComfyUI"                    (no workflow)
-    const title = document.title || "";
+    // Try newer ComfyUI workflowManager API first
+    try {
+        const wfName = app.workflowManager?.activeWorkflow?.name;
+        if (wfName) {
+            return wfName.replace(/\.(json|png|svg)$/i, "").replace(/[<>:"/\\|?*]/g, "").trim() || "workflow";
+        }
+    } catch (_) {}
 
-    // Strip the " - ComfyUI" suffix
-    const match = title.match(/^(.+?)\s*[-–]\s*ComfyUI\s*$/);
+    // Fall back to parsing document.title
+    const title = document.title || "";
+    const match = title.match(/^(.+?)\s*[-–|]\s*ComfyUI\s*$/);
     let name = match ? match[1] : "";
 
-    // Strip leading dirty/progress indicators:  " *", "[30%]", "[100%][2 nodes running]"
-    name = name.replace(/^[\s*]+/, "")           // remove leading spaces and asterisks
-               .replace(/^\[.*?\]\s*/g, "")      // remove [progress%] blocks
+    name = name.replace(/^[\s*]+/, "")
+               .replace(/^\[.*?\]\s*/g, "")
                .trim();
-
-    // Remove file extension if present
     name = name.replace(/\.(json|png|svg)$/i, "");
-
-    // Sanitize: remove characters invalid in filenames
     name = name.replace(/[<>:"/\\|?*]/g, "").trim();
 
     return name || "workflow";
@@ -340,78 +251,115 @@ async function exportPng() {
 }
 
 // ─── ZIP packer (minimal, no library needed) ─────────────
+//
+// Uses two mechanisms for maximum tool compatibility:
+//   1. General Purpose Bit Flag bit 11 (0x0800) — standard UTF-8 declaration
+//   2. Info-ZIP Unicode Path Extra Field (tag 0x7075) — recognized by 7-zip,
+//      WinRAR, Windows 11 Explorer, macOS, Python zipfile, etc.
+//
+// Without 0x7075, many tools (especially older Windows Explorer) silently
+// ignore 0x0800 and decode the filename bytes using the system code page
+// (GBK on Chinese Windows), producing garbled names.
+
+function buildUnicodeExtraField(nameBytes) {
+    // tag 0x7075 layout:
+    //   [0..1]  tag     = 0x7075  (LE uint16)
+    //   [2..3]  size    = 1+4+N   (LE uint16)  — bytes that follow
+    //   [4]     version = 1
+    //   [5..8]  nameCRC = CRC32 of nameBytes (LE uint32)
+    //   [9..]   utf8Name = same nameBytes
+    const payloadSize = 1 + 4 + nameBytes.length;
+    const buf = new ArrayBuffer(4 + payloadSize);
+    const dv  = new DataView(buf);
+    const u8  = new Uint8Array(buf);
+    dv.setUint16(0, 0x7075, true);          // tag
+    dv.setUint16(2, payloadSize, true);     // data size
+    u8[4] = 1;                              // version
+    dv.setUint32(5, crc32buf(nameBytes), true); // CRC32 of original name
+    u8.set(nameBytes, 9);                   // UTF-8 filename
+    return u8;
+}
 
 function createZip(files) {
-    // Minimal ZIP implementation for bundling api.json + workflow.png
-    const localHeaders = [];
-    const centralHeaders = [];
+    const localParts   = [];   // Uint8Array pieces for local entries
+    const centralParts = [];   // Uint8Array pieces for central directory
     let offset = 0;
 
     for (const file of files) {
-        const nameBytes = new TextEncoder().encode(file.name);
-        const data = new Uint8Array(file.data);
+        const nameBytes  = new TextEncoder().encode(file.name);
+        const data       = new Uint8Array(file.data);
+        const dataCRC    = crc32buf(data);
+        const extraField = buildUnicodeExtraField(nameBytes);
+        const extraLen   = extraField.length;
 
-        // Local file header
-        const local = new ArrayBuffer(30 + nameBytes.length + data.length);
+        // ── Local file header (30 + name + extra + data) ──────────────
+        const localSize = 30 + nameBytes.length + extraLen + data.length;
+        const local = new ArrayBuffer(localSize);
         const lv = new DataView(local);
         const lu = new Uint8Array(local);
-        lv.setUint32(0, 0x04034b50, true);  // signature
-        lv.setUint16(4, 20, true);           // version needed
-        lv.setUint16(6, 0, true);            // flags
-        lv.setUint16(8, 0, true);            // compression (store)
-        lv.setUint16(10, 0, true);           // mod time
-        lv.setUint16(12, 0, true);           // mod date
-        lv.setUint32(14, crc32buf(data), true); // crc32
-        lv.setUint32(18, data.length, true); // compressed size
-        lv.setUint32(22, data.length, true); // uncompressed size
-        lv.setUint16(26, nameBytes.length, true); // name length
-        lv.setUint16(28, 0, true);           // extra length
-        lu.set(nameBytes, 30);
-        lu.set(data, 30 + nameBytes.length);
-        localHeaders.push(lu);
 
-        // Central directory header
-        const central = new ArrayBuffer(46 + nameBytes.length);
+        lv.setUint32(0,  0x04034b50, true); // PK\x03\x04 signature
+        lv.setUint16(4,  20,         true); // version needed: 2.0
+        lv.setUint16(6,  0x0800,     true); // flags: UTF-8 (bit 11)
+        lv.setUint16(8,  0,          true); // compression: STORE
+        lv.setUint16(10, 0,          true); // mod time
+        lv.setUint16(12, 0,          true); // mod date
+        lv.setUint32(14, dataCRC,    true); // CRC-32
+        lv.setUint32(18, data.length,true); // compressed size
+        lv.setUint32(22, data.length,true); // uncompressed size
+        lv.setUint16(26, nameBytes.length, true); // filename length
+        lv.setUint16(28, extraLen,   true); // extra field length
+        lu.set(nameBytes, 30);
+        lu.set(extraField, 30 + nameBytes.length);
+        lu.set(data,       30 + nameBytes.length + extraLen);
+        localParts.push(lu);
+
+        // ── Central directory header (46 + name + extra) ──────────────
+        const central = new ArrayBuffer(46 + nameBytes.length + extraLen);
         const cv = new DataView(central);
         const cu = new Uint8Array(central);
-        cv.setUint32(0, 0x02014b50, true);  // signature
-        cv.setUint16(4, 20, true);           // version made by
-        cv.setUint16(6, 20, true);           // version needed
-        cv.setUint16(8, 0, true);            // flags
-        cv.setUint16(10, 0, true);           // compression
-        cv.setUint16(12, 0, true);           // mod time
-        cv.setUint16(14, 0, true);           // mod date
-        cv.setUint32(16, crc32buf(data), true);
-        cv.setUint32(20, data.length, true);
-        cv.setUint32(24, data.length, true);
-        cv.setUint16(28, nameBytes.length, true);
-        cv.setUint16(30, 0, true);           // extra length
-        cv.setUint16(32, 0, true);           // comment length
-        cv.setUint16(34, 0, true);           // disk start
-        cv.setUint16(36, 0, true);           // internal attrs
-        cv.setUint32(38, 0, true);           // external attrs
-        cv.setUint32(42, offset, true);      // local header offset
-        cu.set(nameBytes, 46);
-        centralHeaders.push(cu);
 
-        offset += local.byteLength;
+        cv.setUint32(0,  0x02014b50, true); // PK\x01\x02 signature
+        cv.setUint16(4,  20,         true); // version made by
+        cv.setUint16(6,  20,         true); // version needed
+        cv.setUint16(8,  0x0800,     true); // flags: UTF-8 (bit 11)
+        cv.setUint16(10, 0,          true); // compression: STORE
+        cv.setUint16(12, 0,          true); // mod time
+        cv.setUint16(14, 0,          true); // mod date
+        cv.setUint32(16, dataCRC,    true); // CRC-32
+        cv.setUint32(20, data.length,true); // compressed size
+        cv.setUint32(24, data.length,true); // uncompressed size
+        cv.setUint16(28, nameBytes.length, true); // filename length
+        cv.setUint16(30, extraLen,   true); // extra field length
+        cv.setUint16(32, 0,          true); // comment length
+        cv.setUint16(34, 0,          true); // disk number start
+        cv.setUint16(36, 0,          true); // internal attributes
+        cv.setUint32(38, 0,          true); // external attributes
+        cv.setUint32(42, offset,     true); // local header offset
+        cu.set(nameBytes, 46);
+        cu.set(extraField, 46 + nameBytes.length);
+        centralParts.push(cu);
+
+        offset += localSize;
     }
 
-    const centralSize = centralHeaders.reduce((s, c) => s + c.length, 0);
-
-    // End of central directory
+    // ── End of central directory ───────────────────────────────────────
+    const centralSize = centralParts.reduce((s, c) => s + c.length, 0);
     const eocd = new ArrayBuffer(22);
-    const ev = new DataView(eocd);
-    ev.setUint32(0, 0x06054b50, true);
-    ev.setUint16(4, 0, true);
-    ev.setUint16(6, 0, true);
-    ev.setUint16(8, files.length, true);
-    ev.setUint16(10, files.length, true);
-    ev.setUint32(12, centralSize, true);
-    ev.setUint32(16, offset, true);
-    ev.setUint16(20, 0, true);
+    const ev   = new DataView(eocd);
+    ev.setUint32(0,  0x06054b50,       true); // PK\x05\x06
+    ev.setUint16(4,  0,                true); // disk number
+    ev.setUint16(6,  0,                true); // disk with central dir
+    ev.setUint16(8,  files.length,     true); // entries on this disk
+    ev.setUint16(10, files.length,     true); // total entries
+    ev.setUint32(12, centralSize,      true); // central dir size
+    ev.setUint32(16, offset,           true); // central dir offset
+    ev.setUint16(20, 0,                true); // comment length
 
-    return new Blob([...localHeaders, ...centralHeaders, new Uint8Array(eocd)], { type: "application/zip" });
+    return new Blob(
+        [...localParts, ...centralParts, new Uint8Array(eocd)],
+        { type: "application/zip" }
+    );
 }
 
 function crc32buf(buf) {
@@ -439,7 +387,6 @@ let busy = false;
 async function onExportApi() {
     if (busy) return;
     busy = true;
-    setBusy(true);
     try {
         const result = await exportApiJson();
         if (result) {
@@ -449,14 +396,12 @@ async function onExportApi() {
         }
     } finally {
         busy = false;
-        setBusy(false);
     }
 }
 
 async function onExportPng() {
     if (busy) return;
     busy = true;
-    setBusy(true);
     try {
         const blob = await exportPng();
         if (blob) {
@@ -466,14 +411,12 @@ async function onExportPng() {
         }
     } finally {
         busy = false;
-        setBusy(false);
     }
 }
 
 async function onExportBoth() {
     if (busy) return;
     busy = true;
-    setBusy(true);
     try {
         const name = getWorkflowName();
         const [apiResult, pngBlob] = await Promise.all([exportApiJson(), exportPng()]);
@@ -483,60 +426,17 @@ async function onExportBoth() {
         }
         const files = [];
         if (apiResult) {
-            files.push({ name: `${name}/${name}.json`, data: await apiResult.blob.arrayBuffer() });
+            files.push({ name: `${name}.json`, data: await apiResult.blob.arrayBuffer() });
         }
         if (pngBlob) {
-            files.push({ name: `${name}/${name}.png`, data: await pngBlob.arrayBuffer() });
+            files.push({ name: `${name}.png`, data: await pngBlob.arrayBuffer() });
         }
         const zip = createZip(files);
         downloadBlob(zip, `${name}.zip`);
         toast(`Exported ${name}.zip`);
     } finally {
         busy = false;
-        setBusy(false);
     }
-}
-
-// ─── UI panel ────────────────────────────────────────────
-
-let buttons = [];
-
-function setBusy(v) {
-    buttons.forEach(b => b.disabled = v);
-}
-
-function createPanel() {
-    const panel = document.createElement("div");
-    panel.id = "export-helper-panel";
-
-    // Title row (click to collapse/expand)
-    const titleRow = document.createElement("div");
-    titleRow.className = "ehp-title";
-    titleRow.innerHTML = `<span class="arrow">▼</span> Export Helper`;
-    titleRow.onclick = () => panel.classList.toggle("collapsed");
-    panel.appendChild(titleRow);
-
-    // Button container
-    const btnRow = document.createElement("div");
-    btnRow.className = "ehp-btn-row";
-
-    const btnDefs = [
-        { cls: "api",  icon: "{ }",  label: "Export API",       action: onExportApi },
-        { cls: "png",  icon: "🖼",   label: "Export PNG",       action: onExportPng },
-        { cls: "both", icon: "📦",   label: "Export API + PNG", action: onExportBoth },
-    ];
-
-    for (const def of btnDefs) {
-        const btn = document.createElement("button");
-        btn.className = `ehp-btn ${def.cls}`;
-        btn.innerHTML = `<span class="icon">${def.icon}</span><span class="label">${def.label}</span>`;
-        btn.onclick = def.action;
-        btnRow.appendChild(btn);
-        buttons.push(btn);
-    }
-
-    panel.appendChild(btnRow);
-    return panel;
 }
 
 // ─── Extension registration ─────────────────────────────
@@ -551,11 +451,7 @@ app.registerExtension({
     },
 
     async setup() {
-        // Insert floating panel into the page
-        const panel = createPanel();
-        document.body.appendChild(panel);
-
-        // Also try to add buttons into Manager-style menu bar
+        // Add buttons into menu bar
         try {
             const { ComfyButton } = await import("../../scripts/ui/components/button.js");
             const { ComfyButtonGroup } = await import("../../scripts/ui/components/buttonGroup.js");
