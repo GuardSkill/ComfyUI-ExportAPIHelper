@@ -1,7 +1,7 @@
 [project]
 name = "comfyui-export-api-helper"
 description = "One-click export workflow as API JSON (with LoadImage placeholder replacement), PNG image, or both bundled as ZIP."
-version = "1.0.1"
+version = "1.0.2"
 license = {file = "LICENSE"}
 classifiers = [
     "Operating System :: OS Independent",
