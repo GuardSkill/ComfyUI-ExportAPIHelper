@@ -123,6 +123,24 @@ async function exportApiJson() {
     }
 }
 
+// ─── Export: Workflow JSON (non-API, no LoadImage replacement) ────────────
+
+async function exportWorkflowJson() {
+    try {
+        const result = await app.graphToPrompt();
+        if (!result || !result.workflow) {
+            toast("No workflow to export", "error");
+            return null;
+        }
+        const jsonStr = JSON.stringify(result.workflow, null, 2);
+        return { json: jsonStr, blob: new Blob([jsonStr], { type: "application/json" }) };
+    } catch (e) {
+        console.error(`[${EXTENSION_NAME}] Export workflow error:`, e);
+        toast("Export workflow failed: " + e.message, "error");
+        return null;
+    }
+}
+
 // ─── Export: PNG workflow image ───────────────────────────
 
 class PngExporter {
@@ -419,17 +437,17 @@ async function onExportBoth() {
     busy = true;
     try {
         const name = getWorkflowName();
-        const [apiResult, pngBlob] = await Promise.all([exportApiJson(), exportPng()]);
-        if (!apiResult && !pngBlob) {
+        const [workflowResult, apiResult] = await Promise.all([exportWorkflowJson(), exportApiJson()]);
+        if (!workflowResult && !apiResult) {
             toast("Export failed", "error");
             return;
         }
         const files = [];
-        if (apiResult) {
-            files.push({ name: `${name}.json`, data: await apiResult.blob.arrayBuffer() });
+        if (workflowResult) {
+            files.push({ name: `${name}.json`, data: await workflowResult.blob.arrayBuffer() });
         }
-        if (pngBlob) {
-            files.push({ name: `${name}.png`, data: await pngBlob.arrayBuffer() });
+        if (apiResult) {
+            files.push({ name: `${name}_api.json`, data: await apiResult.blob.arrayBuffer() });
         }
         const zip = createZip(files);
         downloadBlob(zip, `${name}.zip`);
@@ -474,7 +492,7 @@ app.registerExtension({
                 new ComfyButton({
                     icon: "package-variant-closed",
                     action: onExportBoth,
-                    tooltip: "Export API + PNG as ZIP",
+                    tooltip: "Export workflow JSON + API JSON as ZIP",
                     content: "ZIP",
                     classList: "comfyui-button comfyui-menu-mobile-collapse",
                 }).element
